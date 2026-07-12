@@ -1,0 +1,6 @@
+{
+  "name": "منزل اليوتيوب السريع",
+  "description": "تطبيق متكامل وسريع لتحميل مقاطع الفيديو وقوائم التشغيل من يوتيوب بجودات وصيغ مختلفة مع دعم استئناف التحميل في الخلفية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
