@@ -81,110 +81,138 @@ object YoutubeExtractor {
         val url = "https://www.youtube.com/youtubei/v1/player"
         val mediaType = "application/json; charset=utf-8".toMediaType()
         
-        // JSON Payload using ANDROID_TESTSUITE client which returns direct streams without signature cipher
-        val payload = """
-            {
-                "videoId": "$videoId",
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_TESTSUITE",
-                        "clientVersion": "1.9",
-                        "hl": "ar",
-                        "gl": "EG",
-                        "utcOffsetMinutes": 120
+        val clients = listOf(
+            Pair("ANDROID_TESTSUITE", "1.9"),
+            Pair("TVHTML5", "7.20190912.01.00"),
+            Pair("ANDROID", "17.31.35"),
+            Pair("WEB_EMBEDDED_PLAYER", "1.20210621.02.00"),
+            Pair("WEB", "2.20210621.02.00")
+        )
+
+        var lastErrorReason = "تعذر الحصول على معلومات الفيديو من يوتيوب"
+        
+        for ((clientName, clientVersion) in clients) {
+            try {
+                val payload = """
+                    {
+                        "videoId": "$videoId",
+                        "context": {
+                            "client": {
+                                "clientName": "$clientName",
+                                "clientVersion": "$clientVersion",
+                                "hl": "ar",
+                                "gl": "EG",
+                                "utcOffsetMinutes": 120
+                            }
+                        }
+                    }
+                """.trimIndent()
+
+                val request = Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody(mediaType))
+                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
+                    .addHeader("Content-Type", "application/json")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        Log.w(TAG, "Client $clientName failed with response code: ${response.code}")
+                        return@use
+                    }
+                    
+                    val responseBody = response.body?.string() ?: return@use
+                    val json = JSONObject(responseBody)
+                    
+                    val playabilityStatus = json.optJSONObject("playabilityStatus")
+                    val status = playabilityStatus?.optString("status") ?: "OK"
+                    if (status == "ERROR" || status == "UNPLAYABLE") {
+                        val reason = playabilityStatus?.optString("reason") ?: "Unknown error"
+                        lastErrorReason = reason
+                        Log.w(TAG, "Client $clientName returned status $status. Reason: $reason")
+                        return@use
+                    }
+
+                    val videoDetails = json.optJSONObject("videoDetails") ?: return@use
+                    val streamingData = json.optJSONObject("streamingData") ?: return@use
+                    
+                    val title = videoDetails.optString("title") ?: "Unknown Title"
+                    val author = videoDetails.optString("author") ?: "Unknown Author"
+                    val lengthSeconds = videoDetails.optLong("lengthSeconds", 0L)
+                    
+                    // Thumbnail extraction
+                    val thumbnailObj = videoDetails.optJSONObject("thumbnail")
+                    val thumbnailsArray = thumbnailObj?.optJSONArray("thumbnails")
+                    var thumbnailUrl = "https://img.youtube.com/vi/$videoId/hqdefault.jpg" // default fallback
+                    if (thumbnailsArray != null && thumbnailsArray.length() > 0) {
+                        // Get the last one (highest resolution)
+                        val lastThumb = thumbnailsArray.optJSONObject(thumbnailsArray.length() - 1)
+                        thumbnailUrl = lastThumb?.optString("url") ?: thumbnailUrl
+                    }
+
+                    val formats = ArrayList<StreamFormat>()
+                    
+                    // Parse progressive formats (video + audio merged, e.g. 720p, 360p)
+                    val formatsArray = streamingData.optJSONArray("formats")
+                    if (formatsArray != null) {
+                        for (i in 0 until formatsArray.length()) {
+                            val formatJson = formatsArray.optJSONObject(i) ?: continue
+                            parseFormat(formatJson, lengthSeconds)?.let { formats.add(it) }
+                        }
+                    }
+                    
+                    // Parse adaptive formats (separate video or audio, e.g. 1080p, 1440p, audio m4a)
+                    val adaptiveArray = streamingData.optJSONArray("adaptiveFormats")
+                    if (adaptiveArray != null) {
+                        for (i in 0 until adaptiveArray.length()) {
+                            val formatJson = adaptiveArray.optJSONObject(i) ?: continue
+                            parseFormat(formatJson, lengthSeconds)?.let { formats.add(it) }
+                        }
+                    }
+
+                    // Subtitles (Captions) extraction
+                    val subtitles = ArrayList<SubtitleTrack>()
+                    val captions = json.optJSONObject("captions")
+                    val playerCaptionsTracklistRenderer = captions?.optJSONObject("playerCaptionsTracklistRenderer")
+                    val captionTracks = playerCaptionsTracklistRenderer?.optJSONArray("captionTracks")
+                    if (captionTracks != null) {
+                        for (i in 0 until captionTracks.length()) {
+                            val track = captionTracks.optJSONObject(i) ?: continue
+                            val languageCode = track.optString("languageCode") ?: continue
+                            val languageName = track.optJSONObject("name")?.optString("simpleText") ?: languageCode
+                            val baseUrl = track.optString("baseUrl") ?: continue
+                            subtitles.add(SubtitleTrack(languageCode, languageName, baseUrl))
+                        }
+                    }
+
+                    // Sort formats: Higher resolution/bitrate first
+                    val sortedFormats = formats.sortedWith(
+                        compareByDescending<StreamFormat> { !it.isAudioOnly }
+                            .thenByDescending { getQualityScore(it.qualityLabel) }
+                            .thenByDescending { it.bitrate }
+                    )
+
+                    // If we successfully parsed formats, we return the VideoMetadata!
+                    if (sortedFormats.isNotEmpty() || lengthSeconds > 0) {
+                        Log.i(TAG, "Successfully extracted metadata using client: $clientName")
+                        return VideoMetadata(
+                            videoId = videoId,
+                            title = title,
+                            author = author,
+                            durationSeconds = lengthSeconds,
+                            thumbnailUrl = thumbnailUrl,
+                            formats = sortedFormats,
+                            subtitles = subtitles
+                        )
                     }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error executing request with client $clientName", e)
+                lastErrorReason = e.message ?: "Unknown request error"
             }
-        """.trimIndent()
-
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toRequestBody(mediaType))
-            .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36")
-            .addHeader("Content-Type", "application/json")
-            .build()
-
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("Failed to fetch video player info: $response")
-            
-            val responseBody = response.body?.string() ?: return null
-            val json = JSONObject(responseBody)
-            
-            val playabilityStatus = json.optJSONObject("playabilityStatus")
-            val status = playabilityStatus?.optString("status") ?: "OK"
-            if (status == "ERROR" || status == "UNPLAYABLE") {
-                val reason = playabilityStatus?.optString("reason") ?: "Unknown error"
-                throw IOException("YouTube Blocked: $reason")
-            }
-
-            val videoDetails = json.optJSONObject("videoDetails") ?: return null
-            val title = videoDetails.optString("title") ?: "Unknown Title"
-            val author = videoDetails.optString("author") ?: "Unknown Author"
-            val lengthSeconds = videoDetails.optLong("lengthSeconds", 0L)
-            
-            // Thumbnail extraction
-            val thumbnailObj = videoDetails.optJSONObject("thumbnail")
-            val thumbnailsArray = thumbnailObj?.optJSONArray("thumbnails")
-            var thumbnailUrl = "https://img.youtube.com/vi/$videoId/hqdefault.jpg" // default fallback
-            if (thumbnailsArray != null && thumbnailsArray.length() > 0) {
-                // Get the last one (highest resolution)
-                val lastThumb = thumbnailsArray.optJSONObject(thumbnailsArray.length() - 1)
-                thumbnailUrl = lastThumb?.optString("url") ?: thumbnailUrl
-            }
-
-            val streamingData = json.optJSONObject("streamingData") ?: return null
-            val formats = ArrayList<StreamFormat>()
-            
-            // Parse progressive formats (video + audio merged, e.g. 720p, 360p)
-            val formatsArray = streamingData.optJSONArray("formats")
-            if (formatsArray != null) {
-                for (i in 0 until formatsArray.length()) {
-                    val formatJson = formatsArray.optJSONObject(i) ?: continue
-                    parseFormat(formatJson, lengthSeconds)?.let { formats.add(it) }
-                }
-            }
-            
-            // Parse adaptive formats (separate video or audio, e.g. 1080p, 1440p, audio m4a)
-            val adaptiveArray = streamingData.optJSONArray("adaptiveFormats")
-            if (adaptiveArray != null) {
-                for (i in 0 until adaptiveArray.length()) {
-                    val formatJson = adaptiveArray.optJSONObject(i) ?: continue
-                    parseFormat(formatJson, lengthSeconds)?.let { formats.add(it) }
-                }
-            }
-
-            // Subtitles (Captions) extraction
-            val subtitles = ArrayList<SubtitleTrack>()
-            val captions = json.optJSONObject("captions")
-            val playerCaptionsTracklistRenderer = captions?.optJSONObject("playerCaptionsTracklistRenderer")
-            val captionTracks = playerCaptionsTracklistRenderer?.optJSONArray("captionTracks")
-            if (captionTracks != null) {
-                for (i in 0 until captionTracks.length()) {
-                    val track = captionTracks.optJSONObject(i) ?: continue
-                    val languageCode = track.optString("languageCode") ?: continue
-                    val languageName = track.optJSONObject("name")?.optString("simpleText") ?: languageCode
-                    val baseUrl = track.optString("baseUrl") ?: continue
-                    subtitles.add(SubtitleTrack(languageCode, languageName, baseUrl))
-                }
-            }
-
-            // Sort formats: Higher resolution/bitrate first
-            val sortedFormats = formats.sortedWith(
-                compareByDescending<StreamFormat> { !it.isAudioOnly }
-                    .thenByDescending { getQualityScore(it.qualityLabel) }
-                    .thenByDescending { it.bitrate }
-            )
-
-            return VideoMetadata(
-                videoId = videoId,
-                title = title,
-                author = author,
-                durationSeconds = lengthSeconds,
-                thumbnailUrl = thumbnailUrl,
-                formats = sortedFormats,
-                subtitles = subtitles
-            )
         }
+        
+        throw IOException("YouTube Blocked: $lastErrorReason")
     }
 
     private fun parseFormat(json: JSONObject, durationSeconds: Long): StreamFormat? {
